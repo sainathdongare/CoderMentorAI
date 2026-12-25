@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import json
 from pathlib import Path
-from unittest.mock import patch
 
 from streamlit.testing.v1 import AppTest
 
@@ -99,11 +98,8 @@ def test_new_problem_appears_in_both_practice_and_ai_tutor_and_progress_persists
     assert prog_check is not None and prog_check["status"] == "solved"
     assert len(prog_check["examples"]) >= 2
 
-    # Authenticate as a real verified user (no auth bypass)
-    captured: dict[str, str] = {}
-    with patch.object(auth_service, "send_verification_email", lambda *a: (captured.update({"otp": a[2]}) or (True, "ok"))):
-        auth_service.register_user("Sync Student", "sync@example.com", "SyncPass!123", "SyncPass!123", db_path=db_file)
-    auth_service.verify_email_code("sync@example.com", captured["otp"], db_path=db_file)
+    # Authenticate as a real registered user (no auth bypass)
+    auth_service.register_user("Sync Student", "sync@example.com", "SyncPass!123", "SyncPass!123", db_path=db_file)
     login_res = auth_service.login_user("sync@example.com", "SyncPass!123", db_path=db_file)
 
     # Verify BOTH Practice and AI Tutor can open the exact same newly imported ID

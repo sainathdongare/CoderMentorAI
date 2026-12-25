@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 from pathlib import Path
-from unittest.mock import patch
 
 from streamlit.testing.v1 import AppTest
 
@@ -37,10 +36,7 @@ def test_learn_flow_empty_comment_valid_and_next_question(tmp_path: Path, monkey
     init_db(db_file)
     seed_questions(get_all_questions(), db_path=db_file)
 
-    captured: dict[str, str] = {}
-    with patch.object(auth_service, "send_verification_email", lambda *a: (captured.update({"otp": a[2]}) or (True, "ok"))):
-        reg = auth_service.register_user("Flow Student", "flow@example.com", "FlowPass!123", "FlowPass!123", db_path=db_file)
-    auth_service.verify_email_code("flow@example.com", captured["otp"], db_path=db_file)
+    reg = auth_service.register_user("Flow Student", "flow@example.com", "FlowPass!123", "FlowPass!123", db_path=db_file)
     login_res = auth_service.login_user("flow@example.com", "FlowPass!123", db_path=db_file)
     uid = int(reg["user_id"])
 

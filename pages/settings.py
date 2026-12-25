@@ -5,8 +5,8 @@ from __future__ import annotations
 import streamlit as st
 
 from ai_tutor import get_ai_mode, test_gemini_connection
+from auth_service import change_password
 from database import get_student, reset_student_progress, update_student
-from email_service import get_configured_provider, test_email_connection
 
 
 def render_settings(student_id: int = 1) -> None:
@@ -60,27 +60,32 @@ def render_settings(student_id: int = 1) -> None:
             st.warning(status_msg)
 
     st.divider()
-    st.subheader("Transactional Email Status (Resend)")
-    email_provider = get_configured_provider()
-    if email_provider:
-        st.success(f"**Active Provider:** {email_provider.upper()} (credentials loaded from backend `.env`)")
+    st.subheader("Change Password")
+    session_token = st.session_state.get("auth_session_token")
+    if session_token and student.get("password_hash"):
+        with st.form("change_password_form", clear_on_submit=True):
+            current_pw = st.text_input("Current password", type="password", placeholder="Enter your current password")
+            new_pw = st.text_input(
+                "New password",
+                type="password",
+                placeholder="Min 8 chars, uppercase, lowercase, number & symbol",
+            )
+            confirm_pw = st.text_input("Confirm new password", type="password", placeholder="Re-enter new password")
+            pw_submitted = st.form_submit_button("Update Password", type="primary")
+        if pw_submitted:
+            res = change_password(
+                student_id,
+                current_pw,
+                new_pw,
+                confirm_pw,
+                current_session_token=session_token,
+            )
+            if res["ok"]:
+                st.success(res["message"])
+            else:
+                st.error(res["error"])
     else:
-        st.info(
-            "Resend is not configured yet. Add `RESEND_API_KEY` and `EMAIL_FROM` "
-            "(for testing: `CodeMentor AI <onboarding@resend.dev>`) to `.env`."
-        )
-    test_recipient = st.text_input(
-        "Send test email to",
-        value=student.get("email", ""),
-        placeholder="you@example.com",
-        key="settings_test_email_to",
-    )
-    if st.button("Send Test Email", disabled=not bool(email_provider)):
-        ok_mail, mail_msg = test_email_connection(test_recipient)
-        if ok_mail:
-            st.success(mail_msg)
-        else:
-            st.warning(mail_msg)
+        st.info("Sign in to your account to change your password.")
 
     st.divider()
     st.subheader("Reset Learning Progress")

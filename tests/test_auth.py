@@ -2,24 +2,25 @@
 
 from __future__ import annotations
 
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from unittest.mock import patch
 
 from streamlit.testing.v1 import AppTest
 
-import auth_service
 from auth_service import (
+    REMEMBER_ME_DAYS,
+    SESSION_HOURS,
+    _hash_token,
+    change_password,
     get_authenticated_user,
     hash_password,
     login_user,
     logout_session,
     register_user,
-    request_password_reset,
-    reset_password_with_token,
-    verify_email_code,
     verify_password,
 )
 from database import (
+    get_connection,
     init_db,
     query_question_bank,
     record_bank_progress,
@@ -40,19 +41,9 @@ def _init_auth_db(tmp_path: Path, monkeypatch) -> Path:
     return db_file
 
 
-def _register_and_verify(email: str, name: str, password: str, db_path: Path) -> int:
-    captured: dict[str, str] = {}
-
-    def fake_send(to_email, full_name, otp_code, verify_link):
-        captured["otp"] = otp_code
-        return True, "sent"
-
-    with patch.object(auth_service, "send_verification_email", fake_send):
-        reg = register_user(name, email, password, password, db_path=db_path)
+def _register_user(email: str, name: str, password: str, db_path: Path) -> int:
+    reg = register_user(name, email, password, password, db_path=db_path)
     assert reg["ok"] is True
-    assert reg["email_sent"] is True
-    ver = verify_email_code(email, captured["otp"], db_path=db_path)
-    assert ver["ok"] is True
     return int(reg["user_id"])
 
 
@@ -66,13 +57,8 @@ def test_scrypt_hashing_and_constant_time_verify() -> None:
     assert verify_password("WrongPass!123", h1) is False
 
 
-def test_full_register_verify_login_logout_and_single_use_otp(tmp_path: Path, monkeypatch) -> None:
+def test_register_duplicate_login_remember_me_and_logout(tmp_path: Path, monkeypatch) -> None:
     db_file = _init_auth_db(tmp_path, monkeypatch)
-    captured: dict[str, str] = {}
-
-    def fake_verify_mail(to_email, full_name, otp_code, verify_link):
-        captured["otp"] = otp_code
-        return True, "mock sent"
 
     # Weak password rejected
     weak = register_user("Alice", "alice@example.com", "weak", "weak", db_path=db_file)
@@ -82,43 +68,60 @@ def test_full_register_verify_login_logout_and_single_use_otp(tmp_path: Path, mo
     mismatch = register_user("Alice", "alice@example.com", "Strong!123", "Strong!456", db_path=db_file)
     assert mismatch["ok"] is False
 
-    # Valid registration
-    with patch.object(auth_service, "send_verification_email", fake_verify_mail):
-        reg = register_user("Alice Smith", "alice@example.com", "Strong!123", "Strong!123", db_path=db_file)
+    # Valid registration works with no email configuration or verification step
+    reg = register_user("Alice Smith", "alice@example.com", "Strong!123", "Strong!123", db_path=db_file)
     assert reg["ok"] is True
+    assert "log in" in reg["message"].lower()
 
-    # Duplicate email rejected
+    # Duplicate email rejected (case-insensitive) with required message
     dup = register_user("Alice Two", "ALICE@example.com", "Strong!123", "Strong!123", db_path=db_file)
     assert dup["ok"] is False
+    assert dup["error"] == "This account already exists. Please log in."
+    assert dup.get("already_exists") is True
 
-    # Unverified login blocked
-    unver = login_user("alice@example.com", "Strong!123", db_path=db_file)
-    assert unver["ok"] is False
-    assert unver.get("needs_verification") is True
-
-    # Verify email succeeds, second reuse fails
-    v_ok = verify_email_code("alice@example.com", captured["otp"], db_path=db_file)
-    assert v_ok["ok"] is True
-
-    # Verified login succeeds & hides sensitive fields
-    login_res = login_user("alice@example.com", "Strong!123", remember_me=True, db_path=db_file)
-    assert login_res["ok"] is True
-    token = login_res["session_token"]
-    user = login_res["user"]
+    # Immediate login with correct credentials succeeds without email verification
+    short_login = login_user("alice@example.com", "Strong!123", remember_me=False, db_path=db_file)
+    assert short_login["ok"] is True
+    short_token = short_login["session_token"]
+    user = short_login["user"]
     assert user["email"] == "alice@example.com"
     assert "password_hash" not in user
+    assert "is_email_verified" not in user
+
+    # Remember Me creates a 30-day session vs 24-hour default session
+    rm_login = login_user("alice@example.com", "Strong!123", remember_me=True, db_path=db_file)
+    assert rm_login["ok"] is True
+    rm_token = rm_login["session_token"]
+
+    with get_connection(db_file) as conn:
+        short_row = conn.execute(
+            "SELECT remember_me, expires_at FROM auth_sessions WHERE session_token_hash = ?",
+            (_hash_token(short_token),),
+        ).fetchone()
+        rm_row = conn.execute(
+            "SELECT remember_me, expires_at FROM auth_sessions WHERE session_token_hash = ?",
+            (_hash_token(rm_token),),
+        ).fetchone()
+
+    now = datetime.now(timezone.utc)
+    short_exp = datetime.strptime(short_row["expires_at"], "%Y-%m-%d %H:%M:%S").replace(tzinfo=timezone.utc)
+    rm_exp = datetime.strptime(rm_row["expires_at"], "%Y-%m-%d %H:%M:%S").replace(tzinfo=timezone.utc)
+    assert short_row["remember_me"] == 0
+    assert rm_row["remember_me"] == 1
+    assert timedelta(hours=SESSION_HOURS - 1) <= (short_exp - now) <= timedelta(hours=SESSION_HOURS + 1)
+    assert timedelta(days=REMEMBER_ME_DAYS - 1) <= (rm_exp - now) <= timedelta(days=REMEMBER_ME_DAYS + 1)
 
     # Session lookup validates server-side
-    assert get_authenticated_user(token, db_path=db_file) is not None
+    assert get_authenticated_user(rm_token, db_path=db_file) is not None
 
     # Logout invalidates session server-side
-    logout_session(token, db_path=db_file)
-    assert get_authenticated_user(token, db_path=db_file) is None
+    logout_session(rm_token, db_path=db_file)
+    assert get_authenticated_user(rm_token, db_path=db_file) is None
 
 
 def test_wrong_password_non_enumeration_and_brute_force_lockout(tmp_path: Path, monkeypatch) -> None:
     db_file = _init_auth_db(tmp_path, monkeypatch)
-    _register_and_verify("bob@example.com", "Bob Jones", "BobPass!99", db_file)
+    _register_user("bob@example.com", "Bob Jones", "BobPass!99", db_file)
 
     unknown = login_user("nobody@example.com", "AnyPass!99", db_path=db_file)
     wrong = login_user("bob@example.com", "Wrong!99", db_path=db_file)
@@ -136,47 +139,73 @@ def test_wrong_password_non_enumeration_and_brute_force_lockout(tmp_path: Path, 
     assert "locked" in blocked_right["error"].lower()
 
 
-def test_forgot_and_reset_password_invalidates_token_and_sessions(tmp_path: Path, monkeypatch) -> None:
+def test_existing_unverified_user_can_login_without_migration(tmp_path: Path, monkeypatch) -> None:
+    """Existing database rows with is_email_verified = 0 must log in cleanly with their password."""
     db_file = _init_auth_db(tmp_path, monkeypatch)
-    _register_and_verify("cara@example.com", "Cara Lee", "OldPass!123", db_file)
+    now = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S")
+    pw_hash = hash_password("LegacyPass!42")
+    with get_connection(db_file) as conn:
+        conn.execute(
+            """
+            INSERT INTO students (
+                name, email, password_hash, is_email_verified,
+                learning_level, theme, daily_goal, hint_preference,
+                created_at, updated_at
+            ) VALUES (?, ?, ?, 0, 'Beginner', 'dark', 3, 'Guided', ?, ?)
+            """,
+            ("Legacy User", "legacy@example.com", pw_hash, now, now),
+        )
 
-    old_login = login_user("cara@example.com", "OldPass!123", db_path=db_file)
-    assert old_login["ok"] is True
-    old_session = old_login["session_token"]
+    res = login_user("legacy@example.com", "LegacyPass!42", db_path=db_file)
+    assert res["ok"] is True
+    assert res["user"]["email"] == "legacy@example.com"
+    assert get_authenticated_user(res["session_token"], db_path=db_file) is not None
 
-    # Non-enumerating response for unknown email
-    unknown_req = request_password_reset("ghost@example.com", db_path=db_file)
-    assert unknown_req["ok"] is True
 
-    captured: dict[str, str] = {}
+def test_change_password_requires_current_and_revokes_other_sessions(tmp_path: Path, monkeypatch) -> None:
+    db_file = _init_auth_db(tmp_path, monkeypatch)
+    uid = _register_user("cara@example.com", "Cara Lee", "OldPass!123", db_file)
 
-    def fake_reset_mail(to_email, full_name, reset_token, reset_link):
-        captured["token"] = reset_token
-        return True, "mock sent"
+    session_keep = login_user("cara@example.com", "OldPass!123", db_path=db_file)["session_token"]
+    session_other = login_user("cara@example.com", "OldPass!123", remember_me=True, db_path=db_file)["session_token"]
 
-    with patch.object(auth_service, "send_password_reset_email", fake_reset_mail):
-        req = request_password_reset("cara@example.com", db_path=db_file)
-    assert req["ok"] is True and req["email_sent"] is True
+    # Wrong current password rejected
+    bad_cur = change_password(uid, "Wrong!123", "NewPass!456", "NewPass!456", current_session_token=session_keep, db_path=db_file)
+    assert bad_cur["ok"] is False
 
-    reset_ok = reset_password_with_token(captured["token"], "NewPass!456", "NewPass!456", db_path=db_file)
-    assert reset_ok["ok"] is True
+    # Weak / mismatched / unchanged new password rejected
+    weak = change_password(uid, "OldPass!123", "weak", "weak", current_session_token=session_keep, db_path=db_file)
+    assert weak["ok"] is False
+    mismatch = change_password(uid, "OldPass!123", "NewPass!456", "NewPass!789", current_session_token=session_keep, db_path=db_file)
+    assert mismatch["ok"] is False
+    same = change_password(uid, "OldPass!123", "OldPass!123", "OldPass!123", current_session_token=session_keep, db_path=db_file)
+    assert same["ok"] is False
 
-    # Single-use token cannot be reused
-    reuse = reset_password_with_token(captured["token"], "Another!789", "Another!789", db_path=db_file)
-    assert reuse["ok"] is False
+    # Valid password change succeeds
+    changed = change_password(
+        uid,
+        "OldPass!123",
+        "NewPass!456",
+        "NewPass!456",
+        current_session_token=session_keep,
+        db_path=db_file,
+    )
+    assert changed["ok"] is True
 
-    # Existing session must be revoked after password reset
-    assert get_authenticated_user(old_session, db_path=db_file) is None
+    # Current session stays active; other sessions are revoked
+    assert get_authenticated_user(session_keep, db_path=db_file) is not None
+    assert get_authenticated_user(session_other, db_path=db_file) is None
 
     # Old password fails; new password works
     assert login_user("cara@example.com", "OldPass!123", db_path=db_file)["ok"] is False
     assert login_user("cara@example.com", "NewPass!456", db_path=db_file)["ok"] is True
 
 
-def test_account_isolation_and_protected_routes(tmp_path: Path, monkeypatch) -> None:
+def test_account_isolation_and_ui_auth_flows(tmp_path: Path, monkeypatch) -> None:
     db_file = _init_auth_db(tmp_path, monkeypatch)
-    alice_id = _register_and_verify("alice2@example.com", "Alice", "Alice!1234", db_file)
-    bob_id = _register_and_verify("bob2@example.com", "Bob", "Bob!123456", db_file)
+    monkeypatch.setenv("CODEMENTOR_AI_MODE", "rule_based")
+    alice_id = _register_user("alice2@example.com", "Alice", "Alice!1234", db_file)
+    bob_id = _register_user("bob2@example.com", "Bob", "Bob!123456", db_file)
 
     # Alice solves CM-ARR-101 and struggles with Recursion; Bob has zero attempts
     record_bank_progress(student_id=alice_id, problem_id="CM-ARR-101", passed=True, verdict="correct", db_path=db_file)
@@ -191,18 +220,12 @@ def test_account_isolation_and_protected_routes(tmp_path: Path, monkeypatch) -> 
         db_path=db_file,
     )
 
-    alice_solved = query_question_bank(alice_id, status="solved", db_path=db_file)
-    bob_solved = query_question_bank(bob_id, status="solved", db_path=db_file)
-    assert alice_solved["total"] == 1
-    assert bob_solved["total"] == 0
-
-    # Shared question bank visible identically to both students
+    assert query_question_bank(alice_id, status="solved", db_path=db_file)["total"] == 1
+    assert query_question_bank(bob_id, status="solved", db_path=db_file)["total"] == 0
     assert query_question_bank(alice_id, db_path=db_file)["total"] == query_question_bank(bob_id, db_path=db_file)["total"]
 
-    alice_mentor = build_mentor_recommendations(alice_id, db_path=db_file)
-    bob_mentor = build_mentor_recommendations(bob_id, db_path=db_file)
-    assert alice_mentor["analytics"]["total_attempted"] == 1
-    assert bob_mentor["analytics"]["total_attempted"] == 0
+    assert build_mentor_recommendations(alice_id, db_path=db_file)["analytics"]["total_attempted"] == 1
+    assert build_mentor_recommendations(bob_id, db_path=db_file)["analytics"]["total_attempted"] == 0
 
     # Unauthenticated visitor can access Dashboard directly (optional login)
     app_path = str(Path(__file__).resolve().parent.parent / "app.py")
@@ -212,9 +235,31 @@ def test_account_isolation_and_protected_routes(tmp_path: Path, monkeypatch) -> 
     assert len(at.sidebar.radio) == 1
     assert any("Log In / Sign Up" in b.label for b in at.sidebar.button)
 
-    # Clicking Log In / Sign Up opens the authentication portal
+    # Clicking Log In / Sign Up opens the clean authentication portal without email warnings or OTP buttons
     login_btn = next(b for b in at.sidebar.button if "Log In / Sign Up" in b.label)
     login_btn.click().run()
     assert not at.exception
     assert any("Sign in" in s.value for s in at.subheader)
+    assert not any("RESEND_API_KEY" in i.value for i in at.info)
+    assert not any("Forgot password" in b.label for b in at.button)
 
+    # Log in via UI form redirects to Dashboard with user's name & Log Out button
+    at.text_input[0].set_value("alice2@example.com")
+    at.text_input[1].set_value("Alice!1234")
+    submit_login = next(b for b in at.button if b.label == "Log In")
+    submit_login.click().run()
+    assert not at.exception
+    assert at.session_state["nav_page"] == "Dashboard"
+    assert any("Log Out" in b.label for b in at.sidebar.button)
+
+    # Settings shows Change Password (no Resend email section)
+    at.sidebar.radio[0].set_value("Settings").run()
+    assert not at.exception
+    assert any("Change Password" in s.value for s in at.subheader)
+    assert not any("Resend" in s.value for s in at.subheader)
+
+    # Logout returns to Guest Mode
+    logout_btn = next(b for b in at.sidebar.button if b.label == "Log Out")
+    logout_btn.click().run()
+    assert not at.exception
+    assert any("Log In / Sign Up" in b.label for b in at.sidebar.button)

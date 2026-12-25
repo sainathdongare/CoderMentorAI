@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 from pathlib import Path
-from unittest.mock import patch
 
 from streamlit.testing.v1 import AppTest
 
@@ -20,10 +19,7 @@ def _login_test_session(tmp_path: Path, monkeypatch) -> str:
     init_db(db_file)
     seed_questions(get_all_questions(), db_path=db_file)
     seed_all_batches(db_path=db_file)
-    captured: dict[str, str] = {}
-    with patch.object(auth_service, "send_verification_email", lambda *a: (captured.update({"otp": a[2]}) or (True, "ok"))):
-        auth_service.register_user("Nav Tester", "nav@example.com", "NavPass!123", "NavPass!123", db_path=db_file)
-    auth_service.verify_email_code("nav@example.com", captured["otp"], db_path=db_file)
+    auth_service.register_user("Nav Tester", "nav@example.com", "NavPass!123", "NavPass!123", db_path=db_file)
     res = auth_service.login_user("nav@example.com", "NavPass!123", db_path=db_file)
     return str(res["session_token"])
 

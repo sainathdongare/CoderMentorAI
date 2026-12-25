@@ -102,9 +102,9 @@ def main() -> None:
     if session_token and current_user is None:
         st.session_state.pop("auth_session_token", None)
 
-    # Open the auth portal when explicitly requested (or via email verification/reset deep links)
+    # Open the auth portal when explicitly requested
     qp_auth = st.query_params.get("auth_view")
-    if (st.session_state.get("show_auth_page") or qp_auth in ("login", "register", "verify", "forgot", "reset")) and current_user is None:
+    if (st.session_state.get("show_auth_page") or qp_auth in ("login", "register")) and current_user is None:
         _apply_theme_and_css("dark")
         st.markdown("<style>[data-testid='stSidebar']{display:none;}</style>", unsafe_allow_html=True)
         render_auth_page()
