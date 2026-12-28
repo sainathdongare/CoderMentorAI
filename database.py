@@ -250,6 +250,65 @@ def init_db(db_path: Path | str | None = None) -> None:
             );
 
             CREATE INDEX IF NOT EXISTS idx_auth_rl_lookup ON auth_rate_limits(bucket_key, action, created_at);
+
+            CREATE TABLE IF NOT EXISTS student_memories (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                student_id INTEGER NOT NULL,
+                memory_key TEXT NOT NULL,
+                memory_type TEXT NOT NULL,
+                topic TEXT NOT NULL DEFAULT 'General',
+                summary TEXT NOT NULL,
+                confidence REAL NOT NULL DEFAULT 0.7,
+                status TEXT NOT NULL DEFAULT 'active',
+                occurrence_count INTEGER NOT NULL DEFAULT 1,
+                correct_streak INTEGER NOT NULL DEFAULT 0,
+                source_chat_hash TEXT DEFAULT '',
+                model_source TEXT DEFAULT 'rule_based',
+                metadata_json TEXT NOT NULL DEFAULT '{}',
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL,
+                FOREIGN KEY (student_id) REFERENCES students(id) ON DELETE CASCADE
+            );
+
+            CREATE INDEX IF NOT EXISTS idx_mem_student_status ON student_memories(student_id, status);
+            CREATE INDEX IF NOT EXISTS idx_mem_student_key ON student_memories(student_id, memory_key);
+            CREATE INDEX IF NOT EXISTS idx_mem_student_topic ON student_memories(student_id, topic);
+
+            CREATE TABLE IF NOT EXISTS memory_history (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                memory_id INTEGER,
+                student_id INTEGER NOT NULL,
+                memory_key TEXT NOT NULL,
+                action TEXT NOT NULL,
+                old_value_json TEXT NOT NULL DEFAULT '{}',
+                new_value_json TEXT NOT NULL DEFAULT '{}',
+                reason TEXT DEFAULT '',
+                actor TEXT NOT NULL DEFAULT 'system',
+                created_at TEXT NOT NULL,
+                FOREIGN KEY (student_id) REFERENCES students(id) ON DELETE CASCADE
+            );
+
+            CREATE INDEX IF NOT EXISTS idx_mem_hist_student ON memory_history(student_id, created_at);
+
+            CREATE TABLE IF NOT EXISTS memory_tombstones (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                student_id INTEGER NOT NULL,
+                memory_key TEXT NOT NULL,
+                source_chat_hash TEXT DEFAULT '',
+                deleted_at TEXT NOT NULL,
+                reason TEXT DEFAULT '',
+                UNIQUE(student_id, memory_key),
+                FOREIGN KEY (student_id) REFERENCES students(id) ON DELETE CASCADE
+            );
+
+            CREATE TABLE IF NOT EXISTS processed_memory_chats (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                student_id INTEGER NOT NULL,
+                chat_hash TEXT NOT NULL,
+                processed_at TEXT NOT NULL,
+                UNIQUE(student_id, chat_hash),
+                FOREIGN KEY (student_id) REFERENCES students(id) ON DELETE CASCADE
+            );
             """
         )
 
@@ -1466,3 +1525,383 @@ def get_adjacent_bank_problem_ids(
             (str(problem_id),),
         ).fetchone()
     return (prev_row["id"] if prev_row else None, next_row["id"] if next_row else None)
+
+
+# ---------------------------------------------------------------------------
+# Persistent Student Memory Low-Level Helpers
+# ---------------------------------------------------------------------------
+
+
+def _deserialize_memory_row(row: sqlite3.Row) -> dict[str, Any]:
+    item = dict(row)
+    try:
+        item["metadata"] = json.loads(item.get("metadata_json") or "{}")
+    except (json.JSONDecodeError, TypeError):
+        item["metadata"] = {}
+    return item
+
+
+def db_list_student_memories(
+    student_id: int,
+    *,
+    statuses: tuple[str, ...] | None = ("active",),
+    topic: str | None = None,
+    memory_type: str | None = None,
+    db_path: Path | str | None = None,
+) -> list[dict[str, Any]]:
+    """Return memory rows for a single student, optionally filtered by status, topic, or type."""
+    clauses = ["student_id = ?"]
+    params: list[Any] = [int(student_id)]
+    if statuses:
+        placeholders = ",".join("?" for _ in statuses)
+        clauses.append(f"status IN ({placeholders})")
+        params.extend(statuses)
+    if topic:
+        clauses.append("LOWER(topic) = LOWER(?)")
+        params.append(topic.strip())
+    if memory_type:
+        clauses.append("LOWER(memory_type) = LOWER(?)")
+        params.append(memory_type.strip())
+
+    sql = f"SELECT * FROM student_memories WHERE {' AND '.join(clauses)} ORDER BY updated_at DESC, id DESC"
+    with get_connection(db_path) as conn:
+        rows = conn.execute(sql, params).fetchall()
+    return [_deserialize_memory_row(r) for r in rows]
+
+
+def db_get_memory_by_id(
+    memory_id: int,
+    student_id: int,
+    db_path: Path | str | None = None,
+) -> dict[str, Any] | None:
+    """Fetch a single memory row strictly scoped to student_id."""
+    with get_connection(db_path) as conn:
+        row = conn.execute(
+            "SELECT * FROM student_memories WHERE id = ? AND student_id = ?",
+            (int(memory_id), int(student_id)),
+        ).fetchone()
+    return _deserialize_memory_row(row) if row else None
+
+
+def db_get_memory_by_key(
+    student_id: int,
+    memory_key: str,
+    *,
+    statuses: tuple[str, ...] | None = ("active", "resolved"),
+    db_path: Path | str | None = None,
+) -> dict[str, Any] | None:
+    """Fetch the most recent memory matching student_id and memory_key."""
+    clauses = ["student_id = ?", "memory_key = ?"]
+    params: list[Any] = [int(student_id), memory_key]
+    if statuses:
+        placeholders = ",".join("?" for _ in statuses)
+        clauses.append(f"status IN ({placeholders})")
+        params.extend(statuses)
+    sql = f"SELECT * FROM student_memories WHERE {' AND '.join(clauses)} ORDER BY id DESC LIMIT 1"
+    with get_connection(db_path) as conn:
+        row = conn.execute(sql, params).fetchone()
+    return _deserialize_memory_row(row) if row else None
+
+
+def db_insert_memory(
+    *,
+    student_id: int,
+    memory_key: str,
+    memory_type: str,
+    topic: str,
+    summary: str,
+    confidence: float = 0.7,
+    status: str = "active",
+    occurrence_count: int = 1,
+    correct_streak: int = 0,
+    source_chat_hash: str = "",
+    model_source: str = "rule_based",
+    metadata: dict[str, Any] | None = None,
+    actor: str = "system",
+    reason: str = "extracted",
+    db_path: Path | str | None = None,
+) -> int:
+    """Insert a new student memory and log its creation in memory_history."""
+    now = _utc_now()
+    meta_json = json.dumps(metadata or {}, sort_keys=True)
+    with get_connection(db_path) as conn:
+        cur = conn.execute(
+            """
+            INSERT INTO student_memories (
+                student_id, memory_key, memory_type, topic, summary, confidence,
+                status, occurrence_count, correct_streak, source_chat_hash,
+                model_source, metadata_json, created_at, updated_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                int(student_id),
+                memory_key,
+                memory_type,
+                topic,
+                summary,
+                float(confidence),
+                status,
+                int(occurrence_count),
+                int(correct_streak),
+                source_chat_hash,
+                model_source,
+                meta_json,
+                now,
+                now,
+            ),
+        )
+        mem_id = int(cur.lastrowid)
+        new_val = {
+            "id": mem_id,
+            "memory_key": memory_key,
+            "memory_type": memory_type,
+            "topic": topic,
+            "summary": summary,
+            "confidence": float(confidence),
+            "status": status,
+            "occurrence_count": int(occurrence_count),
+            "correct_streak": int(correct_streak),
+        }
+        conn.execute(
+            """
+            INSERT INTO memory_history (
+                memory_id, student_id, memory_key, action, old_value_json,
+                new_value_json, reason, actor, created_at
+            ) VALUES (?, ?, ?, 'created', '{}', ?, ?, ?, ?)
+            """,
+            (mem_id, int(student_id), memory_key, json.dumps(new_val), reason, actor, now),
+        )
+    return mem_id
+
+
+def db_update_memory(
+    memory_id: int,
+    student_id: int,
+    *,
+    action: str = "updated",
+    reason: str = "",
+    actor: str = "system",
+    db_path: Path | str | None = None,
+    **fields: Any,
+) -> dict[str, Any] | None:
+    """Update allowed fields on a student memory and append an audit entry in memory_history."""
+    allowed = {
+        "memory_key",
+        "memory_type",
+        "topic",
+        "summary",
+        "confidence",
+        "status",
+        "occurrence_count",
+        "correct_streak",
+        "source_chat_hash",
+        "model_source",
+        "metadata_json",
+    }
+    updates: dict[str, Any] = {}
+    for k, v in fields.items():
+        if k == "metadata" and isinstance(v, dict):
+            updates["metadata_json"] = json.dumps(v, sort_keys=True)
+        elif k in allowed:
+            updates[k] = v
+    if not updates:
+        return db_get_memory_by_id(memory_id, student_id, db_path=db_path)
+
+    now = _utc_now()
+    with get_connection(db_path) as conn:
+        existing_row = conn.execute(
+            "SELECT * FROM student_memories WHERE id = ? AND student_id = ?",
+            (int(memory_id), int(student_id)),
+        ).fetchone()
+        if existing_row is None:
+            return None
+        old_val = dict(existing_row)
+        updates["updated_at"] = now
+        set_clause = ", ".join(f"{k} = ?" for k in updates)
+        params = list(updates.values()) + [int(memory_id), int(student_id)]
+        conn.execute(
+            f"UPDATE student_memories SET {set_clause} WHERE id = ? AND student_id = ?",
+            params,
+        )
+        new_row = conn.execute(
+            "SELECT * FROM student_memories WHERE id = ? AND student_id = ?",
+            (int(memory_id), int(student_id)),
+        ).fetchone()
+        new_val = dict(new_row) if new_row else {}
+        conn.execute(
+            """
+            INSERT INTO memory_history (
+                memory_id, student_id, memory_key, action, old_value_json,
+                new_value_json, reason, actor, created_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                int(memory_id),
+                int(student_id),
+                str(new_val.get("memory_key") or old_val.get("memory_key") or ""),
+                action,
+                json.dumps(old_val),
+                json.dumps(new_val),
+                reason,
+                actor,
+                now,
+            ),
+        )
+    return _deserialize_memory_row(new_row) if new_row else None
+
+
+def db_delete_memory(
+    memory_id: int,
+    student_id: int,
+    *,
+    reason: str = "deleted by user",
+    actor: str = "student",
+    add_tombstone: bool = True,
+    db_path: Path | str | None = None,
+) -> bool:
+    """Soft-delete a student memory, record change history, and add a tombstone to prevent recreation."""
+    now = _utc_now()
+    with get_connection(db_path) as conn:
+        existing_row = conn.execute(
+            "SELECT * FROM student_memories WHERE id = ? AND student_id = ?",
+            (int(memory_id), int(student_id)),
+        ).fetchone()
+        if existing_row is None:
+            return False
+        old_val = dict(existing_row)
+        mem_key = str(old_val["memory_key"])
+        chat_hash = str(old_val.get("source_chat_hash") or "")
+        conn.execute(
+            "UPDATE student_memories SET status = 'deleted', updated_at = ? WHERE id = ? AND student_id = ?",
+            (now, int(memory_id), int(student_id)),
+        )
+        new_val = dict(old_val)
+        new_val["status"] = "deleted"
+        new_val["updated_at"] = now
+        conn.execute(
+            """
+            INSERT INTO memory_history (
+                memory_id, student_id, memory_key, action, old_value_json,
+                new_value_json, reason, actor, created_at
+            ) VALUES (?, ?, ?, 'deleted', ?, ?, ?, ?, ?)
+            """,
+            (
+                int(memory_id),
+                int(student_id),
+                mem_key,
+                json.dumps(old_val),
+                json.dumps(new_val),
+                reason,
+                actor,
+                now,
+            ),
+        )
+        if add_tombstone:
+            conn.execute(
+                """
+                INSERT INTO memory_tombstones (student_id, memory_key, source_chat_hash, deleted_at, reason)
+                VALUES (?, ?, ?, ?, ?)
+                ON CONFLICT(student_id, memory_key) DO UPDATE SET
+                    source_chat_hash = excluded.source_chat_hash,
+                    deleted_at = excluded.deleted_at,
+                    reason = excluded.reason
+                """,
+                (int(student_id), mem_key, chat_hash, now, reason),
+            )
+    return True
+
+
+def db_is_memory_tombstoned(
+    student_id: int,
+    memory_key: str,
+    db_path: Path | str | None = None,
+) -> bool:
+    """Return True if memory_key was explicitly deleted for this student."""
+    with get_connection(db_path) as conn:
+        row = conn.execute(
+            "SELECT 1 FROM memory_tombstones WHERE student_id = ? AND memory_key = ? LIMIT 1",
+            (int(student_id), memory_key),
+        ).fetchone()
+    return row is not None
+
+
+def db_clear_tombstone(
+    student_id: int,
+    memory_key: str,
+    db_path: Path | str | None = None,
+) -> None:
+    """Remove a tombstone (only when user explicitly imports or creates a memory manually)."""
+    with get_connection(db_path) as conn:
+        conn.execute(
+            "DELETE FROM memory_tombstones WHERE student_id = ? AND memory_key = ?",
+            (int(student_id), memory_key),
+        )
+
+
+def db_is_chat_processed(
+    student_id: int,
+    chat_hash: str,
+    db_path: Path | str | None = None,
+) -> bool:
+    """Return True if this chat_hash has already been processed for memory extraction."""
+    if not chat_hash:
+        return False
+    with get_connection(db_path) as conn:
+        row = conn.execute(
+            "SELECT 1 FROM processed_memory_chats WHERE student_id = ? AND chat_hash = ? LIMIT 1",
+            (int(student_id), chat_hash),
+        ).fetchone()
+    return row is not None
+
+
+def db_mark_chat_processed(
+    student_id: int,
+    chat_hash: str,
+    db_path: Path | str | None = None,
+) -> None:
+    """Record a chat_hash as processed so old chats do not re-trigger extraction."""
+    if not chat_hash:
+        return
+    now = _utc_now()
+    with get_connection(db_path) as conn:
+        conn.execute(
+            """
+            INSERT INTO processed_memory_chats (student_id, chat_hash, processed_at)
+            VALUES (?, ?, ?)
+            ON CONFLICT(student_id, chat_hash) DO NOTHING
+            """,
+            (int(student_id), chat_hash, now),
+        )
+
+
+def db_get_memory_history(
+    student_id: int,
+    *,
+    memory_id: int | None = None,
+    limit: int = 100,
+    db_path: Path | str | None = None,
+) -> list[dict[str, Any]]:
+    """Return chronological memory change history for a student."""
+    clauses = ["student_id = ?"]
+    params: list[Any] = [int(student_id)]
+    if memory_id is not None:
+        clauses.append("memory_id = ?")
+        params.append(int(memory_id))
+    sql = (
+        f"SELECT * FROM memory_history WHERE {' AND '.join(clauses)} "
+        "ORDER BY created_at DESC, id DESC LIMIT ?"
+    )
+    params.append(int(limit))
+    with get_connection(db_path) as conn:
+        rows = conn.execute(sql, params).fetchall()
+    result: list[dict[str, Any]] = []
+    for r in rows:
+        item = dict(r)
+        for col in ("old_value_json", "new_value_json"):
+            key = col.replace("_json", "")
+            try:
+                item[key] = json.loads(item.get(col) or "{}")
+            except (json.JSONDecodeError, TypeError):
+                item[key] = {}
+        result.append(item)
+    return result

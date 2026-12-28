@@ -15,6 +15,7 @@ from pages.assessment import render_assessment
 from pages.auth import render_auth_page
 from pages.dashboard import render_dashboard
 from pages.learn import render_learn, render_playground
+from pages.memory import render_memory_page
 from pages.practice import render_practice
 from pages.settings import render_settings
 from pages.weaknesses import render_weaknesses
@@ -30,6 +31,7 @@ NAV_ITEMS = [
     "Challenges",
     "Learning Path",
     "Skill Assessment",
+    "Memory Manager",
     "Settings",
 ]
 
@@ -215,6 +217,8 @@ def main() -> None:
         render_weaknesses(student_id)
     elif page == "Skill Assessment":
         render_assessment(student_id)
+    elif page == "Memory Manager":
+        render_memory_page(student_id)
     elif page == "Settings":
         render_settings(student_id)
 

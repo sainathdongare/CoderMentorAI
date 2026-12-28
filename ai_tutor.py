@@ -376,6 +376,33 @@ def _build_session_memory_context(
     return "\n".join(lines)
 
 
+def _get_persistent_memory_block(
+    student_id: int | None,
+    *,
+    topic: str = "",
+    query_text: str = "",
+    token_budget: int = 250,
+    db_path: Path | str | None = None,
+) -> tuple[str, list[dict[str, Any]]]:
+    """Retrieve token-budgeted persistent memories for the tutor_agent safely."""
+    if student_id is None:
+        return "", []
+    try:
+        from memory_service import retrieve_relevant_memories
+
+        res = retrieve_relevant_memories(
+            int(student_id),
+            topic=topic,
+            query_text=query_text,
+            token_budget=token_budget,
+            agent_name="tutor_agent",
+            db_path=db_path,
+        )
+        return res.get("formatted_context", ""), res.get("memories", [])
+    except Exception:
+        return "", []
+
+
 def _format_question_context(
     question: dict[str, Any] | None,
     student_code: str = "",
@@ -388,6 +415,9 @@ def _format_question_context(
     session_state: dict[str, Any] | None = None,
     has_attempted: bool = False,
     student_message: str = "",
+    student_id: int | None = None,
+    memory_token_budget: int = 250,
+    db_path: Path | str | None = None,
 ) -> str:
     fence = {"Python": "python", "JavaScript": "javascript", "Java": "java", "C": "c", "C++": "cpp"}.get(language, "text")
     parts: list[str] = [
@@ -402,6 +432,17 @@ def _format_question_context(
             student_message=student_message,
         ),
     ]
+    topic = str((question or {}).get("topic", ""))
+    q_desc = f"{(question or {}).get('title', '')} {(question or {}).get('description', '')}".strip()
+    mem_block, _ = _get_persistent_memory_block(
+        student_id,
+        topic=topic,
+        query_text=f"{q_desc}\n{student_message}\n{student_code}\n{error_message}",
+        token_budget=memory_token_budget,
+        db_path=db_path,
+    )
+    if mem_block:
+        parts.append(mem_block)
     if question:
         parts.append(
             f"Current Open Workspace Exercise (reference only when relevant to the student's message or code): "
@@ -483,6 +524,9 @@ def generate_hint(
     session_state: dict[str, Any] | None = None,
     has_attempted: bool = False,
     allow_full_solution: bool = False,
+    student_id: int | None = None,
+    memory_token_budget: int = 250,
+    db_path: Path | str | None = None,
 ) -> str:
     """Generate one progressive hint:
     - Level 1: Conceptual direction
@@ -508,6 +552,9 @@ def generate_hint(
             session_state=session_state,
             has_attempted=has_attempted,
             allow_full_solution=False,
+            student_id=student_id,
+            memory_token_budget=memory_token_budget,
+            db_path=db_path,
         )
         return (
             "Before I show the **Full Solution**, try making at least one attempt in the editor—"
@@ -533,6 +580,9 @@ def generate_hint(
             conversation_history=conversation_history,
             session_state=session_state,
             has_attempted=has_attempted,
+            student_id=student_id,
+            memory_token_budget=memory_token_budget,
+            db_path=db_path,
         )
         prompt = (
             f"{ctx}\n\n"
@@ -549,7 +599,15 @@ def generate_hint(
                 return f"**Full Solution ({language}):**\n{gemini_reply}"
             return f"**Hint {level}:**\n{gemini_reply}"
 
-    return _rule_based_hint(question, level, issues, language=language)
+    q_desc = f"{question.get('title', '')} {question.get('description', '')}".strip()
+    _, mems = _get_persistent_memory_block(
+        student_id,
+        topic=str(question.get("topic", "")),
+        query_text=f"{q_desc}\n{student_code}\n{error_message}",
+        token_budget=memory_token_budget,
+        db_path=db_path,
+    )
+    return _rule_based_hint(question, level, issues, language=language, memories=mems)
 
 
 def _rule_based_hint(
@@ -557,6 +615,7 @@ def _rule_based_hint(
     level: int,
     issues: list[dict[str, Any]] | None = None,
     language: str = "Python",
+    memories: list[dict[str, Any]] | None = None,
 ) -> str:
     hints = question.get("hints") or []
     topic = question.get("topic", "Programming")
@@ -603,7 +662,24 @@ def _rule_based_hint(
         prefix = "**Hint 3 (Implementation Guidance):**"
         prompt_tail = "Please try implementing this and click **Run** to test your attempt!"
 
-    return f"{prefix}\n{core_hint}{issue_note}\n\n{prompt_tail}"
+    memory_note = ""
+    if memories and level < 4:
+        relevant_weakness = next(
+            (
+                m
+                for m in memories
+                if m.get("memory_type") in ("weakness", "mistake_pattern")
+                and int(m.get("keyword_overlap", 0)) > 0
+            ),
+            None,
+        )
+        if relevant_weakness is not None:
+            memory_note = (
+                f"\n\n**Personalized Reminder ({relevant_weakness['topic']}):** "
+                f"{relevant_weakness['summary']}"
+            )
+
+    return f"{prefix}\n{core_hint}{issue_note}{memory_note}\n\n{prompt_tail}"
 
 
 def explain_error(
@@ -829,6 +905,9 @@ def respond_to_student(
     skill_level: str = "Beginner",
     session_state: dict[str, Any] | None = None,
     allow_full_solution: bool = False,
+    student_id: int | None = None,
+    memory_token_budget: int = 250,
+    db_path: Path | str | None = None,
 ) -> str:
     """Handle interactive teaching chat following Understand -> Hint -> Attempt -> Evaluate -> Improve."""
     msg = (student_message or "").strip()
@@ -881,6 +960,9 @@ def respond_to_student(
             session_state=session_state,
             has_attempted=has_attempted,
             allow_full_solution=False,
+            student_id=student_id,
+            memory_token_budget=memory_token_budget,
+            db_path=db_path,
         )
         return (
             "I cannot give you the complete code or final answer, because solving it yourself will make you stronger! "
@@ -900,6 +982,9 @@ def respond_to_student(
             session_state=session_state,
             has_attempted=has_attempted,
             student_message=msg,
+            student_id=student_id,
+            memory_token_budget=memory_token_budget,
+            db_path=db_path,
         )
         prompt = (
             f"{ctx}\n\n"

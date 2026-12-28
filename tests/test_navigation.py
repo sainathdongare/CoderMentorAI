@@ -43,7 +43,7 @@ def test_all_seven_navigation_pages_load_without_errors(tmp_path: Path, monkeypa
 
     radio = at.sidebar.radio[0]
     assert list(radio.options) == NAV_ITEMS
-    assert len(NAV_ITEMS) == 7
+    assert len(NAV_ITEMS) == 8
 
     for page_name in NAV_ITEMS:
         at.sidebar.radio[0].set_value(page_name).run()
