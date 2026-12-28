@@ -45,6 +45,7 @@ from database import (
     record_practice_history,
 )
 from problem_view import render_problem_description
+from memory_service import extract_memories_from_interaction, record_topic_outcome
 from question_bank import get_starter_code
 from seed_bank import BANK_DIFFICULTIES, BANK_QUESTION_TYPES, BANK_TOPICS, seed_all_batches
 
@@ -323,6 +324,7 @@ def _render_playground(student_id: int, theme: str) -> None:
                     has_attempted=True,
                     conversation_history=st.session_state["playground_messages"],
                     language=pg_lang,
+                    student_id=student_id,
                 )
                 st.session_state["playground_messages"].append({"role": "tutor", "message": reply})
                 st.rerun()
@@ -740,6 +742,23 @@ def render_learn(student_id: int = 1) -> None:
                             time_spent_seconds=elapsed,
                         )
                     st.session_state["question_start_ts"] = time.time()
+                    try:
+                        record_topic_outcome(
+                            student_id=student_id,
+                            topic=public_prob["topic"],
+                            passed=bool(suite.passed),
+                        )
+                        extract_memories_from_interaction(
+                            student_id=student_id,
+                            conversation_text=f"Submission verdict: {'passed' if suite.passed else 'failed'}",
+                            student_code=code,
+                            topic=public_prob["topic"],
+                            error_message=suite.first_error or "",
+                            passed=bool(suite.passed),
+                            question_id=selected_bank_id,
+                        )
+                    except Exception:
+                        pass
 
                     tutor_session["attempts_count"] = int(tutor_session.get("attempts_count", 0)) + 1
                     tutor_session["last_outcome"] = (
@@ -1022,6 +1041,7 @@ def render_learn(student_id: int = 1) -> None:
                         tutor_q_with_sol, 1, student_code=code, issues=issues, error_message=last_err,
                         language=selected_lang, skill_level=skill_level, conversation_history=messages,
                         session_state=tutor_session, has_attempted=has_attempted or tutor_session["attempts_count"] > 0,
+                        student_id=student_id,
                     )
                     _append_message(student_id, selected_bank_id, legacy_qid, "student", "Can I have Hint 1?", hint_level=1)
                     _append_message(student_id, selected_bank_id, legacy_qid, "tutor", hint_text, hint_level=1)
@@ -1034,6 +1054,7 @@ def render_learn(student_id: int = 1) -> None:
                         tutor_q_with_sol, 2, student_code=code, issues=issues, error_message=last_err,
                         language=selected_lang, skill_level=skill_level, conversation_history=messages,
                         session_state=tutor_session, has_attempted=has_attempted or tutor_session["attempts_count"] > 0,
+                        student_id=student_id,
                     )
                     _append_message(student_id, selected_bank_id, legacy_qid, "student", "Can I have Hint 2?", hint_level=2)
                     _append_message(student_id, selected_bank_id, legacy_qid, "tutor", hint_text, hint_level=2)
@@ -1046,6 +1067,7 @@ def render_learn(student_id: int = 1) -> None:
                         tutor_q_with_sol, 3, student_code=code, issues=issues, error_message=last_err,
                         language=selected_lang, skill_level=skill_level, conversation_history=messages,
                         session_state=tutor_session, has_attempted=has_attempted or tutor_session["attempts_count"] > 0,
+                        student_id=student_id,
                     )
                     _append_message(student_id, selected_bank_id, legacy_qid, "student", "Can I have Hint 3?", hint_level=3)
                     _append_message(student_id, selected_bank_id, legacy_qid, "tutor", hint_text, hint_level=3)
@@ -1056,6 +1078,7 @@ def render_learn(student_id: int = 1) -> None:
                         tutor_q_with_sol, 4, student_code=code, issues=issues, error_message=last_err,
                         language=selected_lang, skill_level=skill_level, conversation_history=messages,
                         session_state=tutor_session, has_attempted=attempted_now, allow_full_solution=attempted_now,
+                        student_id=student_id,
                     )
                     if attempted_now and 4 not in tutor_session["hints_given"]:
                         tutor_session["hints_given"].append(4)
@@ -1133,8 +1156,20 @@ def render_learn(student_id: int = 1) -> None:
                     teaching_mode=canonical_mode,
                     skill_level=skill_level,
                     session_state=tutor_session,
+                    student_id=student_id,
                 )
                 _append_message(student_id, selected_bank_id, legacy_qid, "tutor", reply, hint_level=0)
+                try:
+                    extract_memories_from_interaction(
+                        student_id=student_id,
+                        conversation_text=f"Student: {user_prompt.strip()}\nTutor: {reply}",
+                        student_code=code,
+                        topic=public_prob["topic"],
+                        error_message=last_err,
+                        question_id=selected_bank_id,
+                    )
+                except Exception:
+                    pass
                 st.rerun()
 
     # ==================== OUTPUT / TEST RESULTS / AST (clean strip below the 3-column IDE) ====================

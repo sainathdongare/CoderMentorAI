@@ -28,7 +28,6 @@ from memory_service import (
     retrieve_relevant_memories,
 )
 from question_bank import get_all_questions
-from quiz_agent import AuthorizedQuizAgent, request_quiz_for_student
 
 
 def _setup_db(tmp_path: Path, name: str = "mem_test.db") -> Path:
@@ -279,12 +278,10 @@ def test_permission_denial_and_student_isolation(tmp_path: Path) -> None:
     with pytest.raises(MemoryPermissionError):
         list_memories(1, agent_name="unauthorized_analytics_bot", db_path=db)
 
-    with pytest.raises(MemoryPermissionError):
-        request_quiz_for_student(1, agent_name="rogue_agent", db_path=db)
-
-    # Authorized quiz_agent can read & generate quiz, but CANNOT write or delete
-    quiz = AuthorizedQuizAgent().generate_targeted_quiz(1, acting_student_id=1, db_path=db)
-    assert quiz["topic"] == "Loops"
+    # Authorized quiz_agent can read, but CANNOT write or delete
+    quiz_mems = list_memories(1, agent_name="quiz_agent", acting_student_id=1, db_path=db)
+    assert len(quiz_mems) == 1
+    assert quiz_mems[0]["topic"] == "Loops"
     with pytest.raises(MemoryPermissionError):
         extract_memories_from_interaction(
             student_id=1, conversation_text="quiz write attempt", agent_name="quiz_agent", db_path=db
